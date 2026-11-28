@@ -3,9 +3,11 @@ FROM python:3.11-slim
 ENV TZ=Asia/Taipei
 RUN ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone
 
-# 安裝繁體中文字型、CUPS 列印工具與 Playwright 所需系統相依套件
+# 安裝繁體中文與 Emoji 字型、CUPS 列印工具與 Playwright 所需系統相依套件
 RUN apt-get update && apt-get install -y --no-install-recommends \
     fonts-noto-cjk \
+    fonts-noto-color-emoji \
+    fontconfig \
     cups \
     cups-client \
     libnss3 \
@@ -21,6 +23,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libxrandr2 \
     libgbm1 \
     libasound2 \
+    && fc-cache -fv \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
