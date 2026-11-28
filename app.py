@@ -1,0 +1,666 @@
+import datetime
+import os
+import random
+import re
+import smtplib
+import subprocess
+import time
+from email.message import EmailMessage
+
+import feedparser
+import icalendar
+import recurring_ical_events
+import requests
+from jinja2 import Template
+from playwright.sync_api import sync_playwright
+
+# ================= 設定區 =================
+ICAL_SOURCES = []
+raw_urls = [u.strip() for u in os.getenv("ICAL_URLS", "").split(",") if u.strip()]
+for idx, item in enumerate(raw_urls, start=1):
+    if "|" in item:
+        label, url = item.split("|", 1)
+        ICAL_SOURCES.append((label.strip(), url.strip()))
+    else:
+        ICAL_SOURCES.append((f"行事曆{idx}", item))
+
+# 花蓮縣吉安鄉座標與 24 小時天氣設定（免 API Key 即可使用 Open-Meteo）
+WEATHER_LOCATION = os.getenv("WEATHER_LOCATION", "花蓮縣吉安鄉").strip()
+WEATHER_LAT = float(os.getenv("WEATHER_LAT", "23.9690"))
+WEATHER_LON = float(os.getenv("WEATHER_LON", "121.5680"))
+
+# 每日一句語錄庫（共 200 句現代生活、勵志與處世智慧，不含詩詞與古文，每次隨機挑選一則）
+DAILY_QUOTES = [
+    {"text": "不必急著把所有事一次看清，先踏實走好眼前這一步，路就會慢慢展開。", "author": "晨間隨筆"},
+    {"text": "真正的從容，不是事情都照劇本走，而是就算有風浪，心裡也留得住一份定力。", "author": "生活智慧"},
+    {"text": "每天只要比昨天的自己多往前一點點，時間就會在不知不覺中替你累積出力量。", "author": "前行微光"},
+    {"text": "照顧好自己的作息與心情，才有餘裕去接住生活中的忙碌與牽掛。", "author": "致自己"},
+    {"text": "我們無法改變風的方向，但可以調整揚帆的角度。", "author": "生活格言"},
+    {"text": "慢一點沒關係，重要的是方向對了，而且你一直在路上。", "author": "給自己的話"},
+    {"text": "把平凡的日子過得認真、把在意的人放在心上，這本身就是一種很棒的成就。", "author": "日常筆記"},
+    {"text": "機會總是留給有準備的人，而平靜的累積，就是最好的準備。", "author": "勵志箴言"},
+    {"text": "今天也是值得好好對待自己的一天，記得喝口水、深呼吸，再出發。", "author": "小默晨報"},
+    {"text": "凡是過去，皆為序章；眼前所見，皆是風景。", "author": "《暴風雨》"},
+    {"text": "不因小事耗盡心神，也不在難關前輕言放棄，溫柔而堅定地走下去。", "author": "處世之道"},
+    {"text": "高山不言自高，深水不語自深；默默耕耘的人，自有收穫的季節。", "author": "靜水流深"},
+    {"text": "當你覺得疲憊時，允許自己停下來喘口氣，休息不是退縮，而是為了走更遠。", "author": "身心平衡"},
+    {"text": "人與人之間最舒服的靠近，是彼此理解卻不勉強，各自安好又相互照應。", "author": "人際溫度"},
+    {"text": "別把別人的眼光當成自己的牢籠，你的人生，自己才是唯一的執筆人。", "author": "自我對話"},
+    {"text": "困難像彈簧，你弱它就強；只要心裡還有火光，就沒有跨不過去的坎。", "author": "韌性信念"},
+    {"text": "小事做得穩，大事才扛得住；日常裡的自律，就是底氣的來源。", "author": "日常修練"},
+    {"text": "有些答案不在急著追問的當下，而在時間走過之後慢慢浮現。", "author": "時間印記"},
+    {"text": "保持好奇心與善意，世界或許不總完美，但總有值得留戀的片段。", "author": "生活視角"},
+    {"text": "不羨慕別人的花期，每朵花都有自己的節氣與綻放時刻。", "author": "各自花期"},
+    {"text": "把情緒放回該在的位置，事情才能回到原本的大小。", "author": "理性與感性"},
+    {"text": "真正的成長，往往發生在那些沒有掌聲、卻依然選擇負責的時刻。", "author": "成熟瞬間"},
+    {"text": "願你既有披荊斬棘的勇氣，也有安放柔軟心事的港灣。", "author": "晨光寄語"},
+    {"text": "水滴石穿，非一日之功；把微小的行動做成習慣，就是複利。", "author": "複利思維"},
+    {"text": "不要因為走得太快而忘了為什麼出發，也不要因為走得太慢而否定努力。", "author": "初心提醒"},
+    {"text": "在喧囂的世界裡，能替自己留下一小塊安靜的角落，就是一種幸福。", "author": "寧靜時光"},
+    {"text": "每一次挫折都在幫你篩選真正重要的事，留下來的都是精華。", "author": "轉念之間"},
+    {"text": "對自己寬容一點，對責任認真一點，生活會回報你剛好的溫度。", "author": "溫柔自律"},
+    {"text": "很多時候，我們不是缺少機會，而是缺少開始的第一步。", "author": "行動力"},
+    {"text": "雲散了天就藍了，心開了事就順了。", "author": "豁達心境"},
+    {"text": "把今天該做的事做好，明天自然少一分慌張、多一分從容。", "author": "今日課題"},
+    {"text": "真正的強大，不是從不跌倒，而是跌倒後還能拍拍灰塵繼續前行。", "author": "堅韌之心"},
+    {"text": "感恩身邊每一份默默的陪伴與支持，那些都是前行的力量。", "author": "心懷感恩"},
+    {"text": "不要用昨天的雨，淋濕今天的陽光。", "author": "晴朗心態"},
+    {"text": "專注在你能控制的事上，其餘的交給時間與緣分。", "author": "課題分離"},
+    {"text": "一本好書、一杯熱茶、一段安靜的獨處，都是給靈魂的充電。", "author": "慢活片刻"},
+    {"text": "黑夜再長，也擋不住黎明的腳步；熬過低谷，便是上坡。", "author": "黎明之前"},
+    {"text": "別害怕改變，真正的安全感，來自於你隨時都有重新開始的能力。", "author": "改變勇氣"},
+    {"text": "把焦慮化為行動，把期待化為準備，心就不會懸在半空。", "author": "踏實前行"},
+    {"text": "家人的平安與笑聲，永遠是疲憊時最踏實的歸處。", "author": "家與牽掛"},
+    {"text": "少一點比較，多一點看見自己已經擁有的美好。", "author": "知足常樂"},
+    {"text": "每一天都是全新的空白頁，寫下什麼，由你決定。", "author": "新的一天"},
+    {"text": "沉住氣，靜下心，該來的不會遲到，該走的也不必強留。", "author": "順其自然"},
+    {"text": "在細節裡講究，在原則裡堅守，這就是做人的份量。", "author": "處事原則"},
+    {"text": "哪怕只是一點微小的進步，也值得為今天的自己點個頭。", "author": "肯定自己"},
+    {"text": "風雨過後，空氣會更清新；走過考驗，心會更通透。", "author": "雨後天晴"},
+    {"text": "不急不躁，穩紮穩打，把每一份努力都變成未來的鋪墊。", "author": "穩健前行"},
+    {"text": "心中有光，所到之處便皆是溫暖。", "author": "心光引路"},
+    {"text": "把生活過成自己喜歡的樣子，不需要向誰證明什麼。", "author": "自在生活"},
+    {"text": "每一次選擇都塑造著未來的模樣，慎重而勇敢地做決定。", "author": "選擇的力量"},
+    {"text": "聽得進建議，守得住底線，這是在複雜世界裡清醒的方式。", "author": "清醒與柔軟"},
+    {"text": "早起一點、整理一點、微笑一點，好狀態往往從小事開始。", "author": "晨間儀式"},
+    {"text": "不怨天，不尤人，做好手邊每一件小事，就是最好的修行。", "author": "躬自厚而薄責於人"},
+    {"text": "願今天的你，既有解決問題的清醒，也有享受當下的輕鬆。", "author": "今日祝福"},
+    {"text": "不慌不忙，把手邊的事一件件理清，混亂就會慢慢退去。", "author": "清醒日常"},
+    {"text": "你不需要每天都光芒萬丈，只要在自己的軌道上穩穩發光就夠了。", "author": "微光絮語"},
+    {"text": "真正能陪你走過低潮的，往往是平日裡養成的規律與好習慣。", "author": "底氣養成"},
+    {"text": "遇到難題時，先問自己這件事一年後還重不重要，答案往往很清楚。", "author": "抽離視角"},
+    {"text": "善待努力的自己，也允許偶爾的放空，張弛有度才走得長久。", "author": "生活節奏"},
+    {"text": "言出必行，行必有果；把承諾放在心上，別人自然會信任你。", "author": "立身之本"},
+    {"text": "不要因為別人的一句話，就否定自己一路走來的付出。", "author": "自我肯定"},
+    {"text": "靜能生慧，淡能明志；心安靜了，看事情才不會偏。", "author": "修心筆記"},
+    {"text": "好運不是憑空掉下來的，而是你一直在準備、一直在往前走。", "author": "累積的力量"},
+    {"text": "把今天的煩惱留在今天，明天的太陽升起時，又是新的開始。", "author": "日日新"},
+    {"text": "面對選擇時，聽從內心最踏實的聲音，通常不會差太遠。", "author": "直覺與清醒"},
+    {"text": "再小的齒輪，只要咬合得準，也能帶動整台機器的運轉。", "author": "角色價值"},
+    {"text": "別急著否定還未發芽的種子，有些努力正在土裡悄悄扎根。", "author": "等待花開"},
+    {"text": "能笑著面對難處，是一種溫柔的強大。", "author": "豁達力量"},
+    {"text": "把時間花在值得的人與事上，生命自然會變得厚實。", "author": "時間選擇"},
+    {"text": "不求一步登天，只求每一步都踩得穩、踩得實。", "author": "穩健步伐"},
+    {"text": "當你願意轉念，原本卡住的地方，往往就多了一條出路。", "author": "轉念智慧"},
+    {"text": "一頓好飯、一覺好眠、一句問候，都是日常裡的小確幸。", "author": "日常幸福"},
+    {"text": "路再遠，只要腳步不停，終究會抵達想去的所在。", "author": "前行信念"},
+    {"text": "別把所有重擔都往心裡攬，適時放下，才能走得更輕快。", "author": "學會放下"},
+    {"text": "真正的成熟，是看清生活的真相後，依然選擇溫柔與善良。", "author": "成熟底色"},
+    {"text": "專注當下，把眼前這一刻做好，未來自然會給你回應。", "author": "當下課題"},
+    {"text": "少說多做，把實力留在行動裡，讓結果自己說話。", "author": "務實態度"},
+    {"text": "情緒來了就接住它，但不被它牽著走，這是一種練習。", "author": "情緒覺察"},
+    {"text": "每一次重新開始，都是把過去的經驗變成新的養分。", "author": "重啟力量"},
+    {"text": "在平凡的崗位上守好分寸、盡好本分，就是一種踏實的光榮。", "author": "本分與擔當"},
+    {"text": "不要怕走彎路，彎路上的風景，有時候正是你需要的禮物。", "author": "旅途風景"},
+    {"text": "心裡有方向，風吹過來也只是順勢推你一把。", "author": "順勢而為"},
+    {"text": "對世界保持溫柔，對自己保持誠實，日子就會越來越順。", "author": "誠實與溫柔"},
+    {"text": "把複雜的事情簡單化，把簡單的事情重複做，做到極致就是專業。", "author": "專注與重複"},
+    {"text": "願你忙碌時有依靠，獨處時有陪伴，疲憊時有歸處。", "author": "晨間祝福"},
+    {"text": "有些事不必爭贏，心裡明白就好；留一點餘地，也是留給自己。", "author": "留白智慧"},
+    {"text": "今天的努力，是為了讓未來的自己多一份選擇的自由。", "author": "自由的代價"},
+    {"text": "別讓猶豫消耗太多能量，想清楚了就勇敢往前踏出一步。", "author": "果斷前行"},
+    {"text": "安靜地變強，是給自己最穩固的安全感。", "author": "靜默成長"},
+    {"text": "無論走到哪裡，記得回頭看看那些陪你走過的人與時光。", "author": "飲水思源"},
+    {"text": "先完成再求完美，把第一步踏出去，很多原本卡住的想法就會自然浮現。", "author": "行動筆記"},
+    {"text": "真正的安全感，來自於你對自己能力與節奏的掌握，而不是外界的承諾。", "author": "內在底氣"},
+    {"text": "每天留十分鐘整理思緒與環境，腦袋會清楚很多，心也會跟著安定下來。", "author": "日常整理"},
+    {"text": "情緒只是當下的訊號，不是命令；看懂它就好，不必急著跟著失控。", "author": "情緒覺察"},
+    {"text": "把重要的事排在精力最好的時候，日子就不會總是被瑣事追著跑。", "author": "時間管理"},
+    {"text": "不需要每件事都立刻有答案，給自己一點時間，很多事會自己理出頭緒。", "author": "耐心陪伴"},
+    {"text": "健康的作息與穩定的睡眠，是撐起所有努力與熱忱最實在的地基。", "author": "生活習慣"},
+    {"text": "面對不確定的局勢時，穩住手邊能掌握的環節，就是最好的應對。", "author": "沉著應對"},
+    {"text": "別把別人的隨口一說，變成自己心裡的長期內耗，你的能量很珍貴。", "author": "能量守護"},
+    {"text": "願意承認不足並持續修正，比死守面子更能帶你走得長遠。", "author": "成長心態"},
+    {"text": "每一次把複雜流程簡化的嘗試，都在替未來的自己省下更多心力。", "author": "系統思維"},
+    {"text": "好關係不是沒有摩擦，而是彼此都願意退半步、好好把話說清楚。", "author": "溝通智慧"},
+    {"text": "在忙碌的日子裡，記得給家人與自己在乎的人留一點真實的陪伴。", "author": "家人時光"},
+    {"text": "不要小看每天一點點的累積，複利往往在你看不太見的地方悄悄發酵。", "author": "長期主義"},
+    {"text": "當事情超出負荷時，先挑最關鍵的一兩件做好，其餘的排隊等待。", "author": "抓大放小"},
+    {"text": "迷惘的時候去走走、吹吹風，換個視角，常常比坐在原地苦想更有用。", "author": "換個視角"},
+    {"text": "守住自己的底線與原則，不需要大聲咆哮，態度堅定就已經很有力量。", "author": "原則與分寸"},
+    {"text": "把每一次失誤當成低成本的測試，記住教訓，然後繼續往前走。", "author": "復盤學習"},
+    {"text": "生活不需要天天精彩，平穩、順心、沒有太多驚嚇，就是很棒的日常。", "author": "平穩幸福"},
+    {"text": "對自己誠實一點，知道什麼時候該衝刺，也知道什麼時候該踩煞車。", "author": "自我調節"},
+    {"text": "別用別人的時間表來催促自己，每個人出發的時間與路況都不一樣。", "author": "自己的節奏"},
+    {"text": "把承諾看重一點，該做到的事盡力做到，信用會成為你最穩的資產。", "author": "信用累積"},
+    {"text": "遇到難搞的狀況時，先處理情緒，再處理事情，順序對了就少一半阻力。", "author": "處事順序"},
+    {"text": "保持對新事物的好奇，哪怕只是多懂一個小工具，也是在擴充自己的工具箱。", "author": "終身學習"},
+    {"text": "休息不是偷懶，而是讓電池充飽，這樣回到崗位上才更有精神。", "author": "合理休息"},
+    {"text": "有些事看破不說破，留一點空間給彼此，日子會少很多不必要的紛爭。", "author": "留白分寸"},
+    {"text": "不要把希望全押在單一選項上，多準備一條退路，心裡會踏實很多。", "author": "風險意識"},
+    {"text": "今天能做好的事不拖到明天，讓明天的自己少背一點債，心情會輕鬆許多。", "author": "今日事今日畢"},
+    {"text": "真正的成熟，是在委屈與失望之後，依然能理性地為自己做選擇。", "author": "成熟選擇"},
+    {"text": "把注意力放回自己身上，少猜測、少比較，生活品質立刻會提升。", "author": "專注自我"},
+    {"text": "再難的關卡也是一天一天過的，把眼光放近一點，先過好今天這一關。", "author": "眼前一步"},
+    {"text": "學會說不，不是變得冷漠，而是把有限的時間留給真正重要的事。", "author": "界線感"},
+    {"text": "工具是拿來幫人的，挑適合自己習慣的就好，不必盲目追逐最新最貴。", "author": "務實選擇"},
+    {"text": "當心裡覺得煩躁時，先喝杯水、伸個懶腰，讓身體幫大腦降降溫。", "author": "身心微調"},
+    {"text": "每一次主動爭取與準備，都是在替未來的自己增加選擇權。", "author": "掌握選擇"},
+    {"text": "把抱怨轉成具體的下一步，哪怕只是一通電話或一行筆記，都比原地停留好。", "author": "解決導向"},
+    {"text": "與其羨慕別人的成果，不如看看人家在看不見的地方下了多少苦功。", "author": "看見努力"},
+    {"text": "生活裡的驚喜往往藏在細節裡，多留心身邊的小事，幸福感會更高。", "author": "覺察美好"},
+    {"text": "做決定前多想一步，做決定後少回頭看，把精力放在把路走穩。", "author": "果斷與穩健"},
+    {"text": "當壓力大的時候，允許自己有一段完全不想任何正事的放空時間。", "author": "心理喘息"},
+    {"text": "把規律當成習慣，把習慣當成自然，很多事就不用每天靠意志力硬撐。", "author": "習慣力量"},
+    {"text": "遇到意見不同的時候，先聽懂對方的出發點，溝通會順利很多。", "author": "傾聽理解"},
+    {"text": "別讓過去的遺憾綁架現在的快樂，能改的就改，不能改的就學著放下。", "author": "活在當下"},
+    {"text": "每一次把事情做到位，都是在替自己的專業與口碑加分。", "author": "專業態度"},
+    {"text": "在疲憊的時候，記得提醒自己已經撐過很多個不容易的時刻了。", "author": "溫柔鼓勵"},
+    {"text": "好的環境能讓人靜下心來，花點時間整理桌面與生活空間很值得。", "author": "環境整理"},
+    {"text": "不要怕慢，最怕的是停在原地卻一直在消耗自己的情緒。", "author": "持續前進"},
+    {"text": "把期待放合理一點，很多煩惱其實是自己給自己設了太高的標準。", "author": "合理期待"},
+    {"text": "每一次新的嘗試都是一次經驗值累積，就算結果不如預期也不算白費。", "author": "經驗累積"},
+    {"text": "照顧好自己，就是對愛你的人最基本也最長情的交代。", "author": "愛自己"},
+    {"text": "當事情一團亂時，先寫下來列成清單，看清楚了就不會那麼慌。", "author": "清單思維"},
+    {"text": "保持冷靜的頭腦與溫暖的心，這兩樣加起來，能走過很多風雨。", "author": "冷靜與溫暖"},
+    {"text": "別把所有責任都往自己身上扛，分清楚哪些是你的事、哪些不是。", "author": "責任界線"},
+    {"text": "每天給自己一個小目標，達成了就給自己一點小小的肯定。", "author": "微目標"},
+    {"text": "真正的從容，是就算計畫被打亂，也能迅速找到替代方案繼續走。", "author": "應變能力"},
+    {"text": "把時間留給能讓你充電的人與事，遠離只會消耗你的雜音。", "author": "能量篩選"},
+    {"text": "很多時候，穩定的狀態比短暫的爆發更能撐到最後。", "author": "耐力賽思維"},
+    {"text": "遇到低潮別急著否定整個人生，這只是其中一段比較顛簸的路。", "author": "低潮視角"},
+    {"text": "把每一份經驗都好好消化，未來的某一天，你會感謝現在的自己。", "author": "沉澱轉化"},
+    {"text": "簡單的生活、清楚的目標、安心的睡眠，就是很踏實的富足。", "author": "踏實富足"},
+    {"text": "不盲從、不輕信，多查證、多思考，讓判斷力成為你的護身符。", "author": "獨立思考"},
+    {"text": "當你開始善待自己的時間，生活也會開始對你溫柔起來。", "author": "時間善待"},
+    {"text": "有時候退一步不是輸，而是看清全局後選擇更聰明的走法。", "author": "全局思維"},
+    {"text": "把每一次出發都當作新的旅程，帶著好心情與準備再出發。", "author": "重新出發"},
+    {"text": "不要害怕問問題，搞懂一件小事，就少一個未來的盲點。", "author": "提問習慣"},
+    {"text": "把生活節奏調慢一點，聽聽身體與心裡真正想說的話。", "author": "慢下腳步"},
+    {"text": "穩住腳步、看準方向，就算風再大，也能一步一步往前挪。", "author": "穩步向前"},
+    {"text": "每一次把小事做好，都是為大事鋪路，沒有白費的功夫。", "author": "鋪墊力量"},
+    {"text": "願你今天順順利利，心裡有光，腳下有路，身邊有暖。", "author": "晨間問候"},
+    {"text": "把今天該處理的事排好順序，一件一件完成，心裡就會越來越踏實。", "author": "順序思維"},
+    {"text": "面對突發狀況時，先深呼吸十秒，讓理智回來再做決定。", "author": "冷靜應對"},
+    {"text": "不需要向每個人解釋你的選擇，走穩自己的路就是最好的回應。", "author": "自我決定"},
+    {"text": "定期檢視自己的作息與習慣，微調一下，往往能換來更好的狀態。", "author": "習慣微調"},
+    {"text": "把難題拆成小步驟，一步一步解決，再大的事也變得好處理。", "author": "拆解問題"},
+    {"text": "尊重自己的感受，也尊重別人的節奏，相處起來會輕鬆許多。", "author": "互相尊重"},
+    {"text": "在忙碌中偷得一點安靜，哪怕只是十分鐘，也能幫心神回血。", "author": "片刻寧靜"},
+    {"text": "別讓一時的情緒毀了長期的計畫，穩住情緒才守得住成果。", "author": "情緒管理"},
+    {"text": "每一次把細節顧好，都是在替未來的自己減少麻煩。", "author": "細節意識"},
+    {"text": "相信努力的意義，也接受事情有它的節奏，不急不躁往前走。", "author": "從容信念"},
+    {"text": "當你覺得卡關時，不妨先放一放，去處理別的事，靈感常在轉身時出現。", "author": "暫停與轉換"},
+    {"text": "把身邊重要的事記下來、排進日程，別全靠大腦死記硬背。", "author": "系統記錄"},
+    {"text": "對自己說一句鼓勵的話，你已經比昨天更懂得照顧自己了。", "author": "自我鼓勵"},
+    {"text": "遇到不同聲音時，先別急著反駁，想想裡面有沒有值得參考的地方。", "author": "開放心態"},
+    {"text": "穩定的輸出比偶爾的衝刺更重要，把步調調成可以長久維持的樣子。", "author": "可持續節奏"},
+    {"text": "把生活過得清爽一點，少一點雜物與雜念，日子會自在很多。", "author": "斷捨離心法"},
+    {"text": "每一個選擇都有代價，選了就好好承擔、好好經營，不輕易後悔。", "author": "選擇負責"},
+    {"text": "在有限的條件下做到最好，就是一種很值得肯定的務實。", "author": "務實精神"},
+    {"text": "記得適時關掉通知與干擾，把整塊時間留給真正重要的事。", "author": "專注時間"},
+    {"text": "走過這段路，你會發現自己比想像中更有韌性。", "author": "看見韌性"},
+    {"text": "把日常的善意留給家人與身邊的人，溫暖會在互動中慢慢流動。", "author": "日常善意"},
+    {"text": "遇到不順心的事，試著問自己這件事能帶給我什麼經驗。", "author": "經驗視角"},
+    {"text": "保持清醒的頭腦，不被短暫的熱鬧或焦慮帶著跑。", "author": "保持清醒"},
+    {"text": "每一天都是重新調整狀態的機會，從今天起好好善待自己。", "author": "日日調整"},
+    {"text": "把該準備的先準備好，機會來的時候才不會手忙腳亂。", "author": "提前準備"},
+    {"text": "少一點情緒化反應，多一點冷靜觀察，很多問題自己會變小。", "author": "冷靜觀察"},
+    {"text": "珍惜能安心吃飯、好好睡覺的日子，這些都是最實在的福氣。", "author": "日常福氣"},
+    {"text": "別拿自己的短處跟別人的長處比，把焦點放回自己的成長。", "author": "比較放下"},
+    {"text": "每次完成一件拖了很久的事，心裡那塊石頭落下的感覺特別好。", "author": "完成感"},
+    {"text": "遇到瓶頸時先調整呼吸與步調，穩住再出發，比硬衝更有效。", "author": "步調調整"},
+    {"text": "把對未來的期待化為今天的行動，日子就會一步步往想去的方向走。", "author": "行動落地"},
+    {"text": "懂得適時抽離，才能看清楚事情的全貌，不被眼前的細節困住。", "author": "抽離看全貌"},
+    {"text": "不管外面的節奏多快，記得幫自己留一點喘息與思考的空間。", "author": "留出空間"},
+    {"text": "把每一次經驗都當作養分，日子久了，你會更有底氣面對未知。", "author": "養分累積"},
+    {"text": "今日份的努力已經到位，剩下的就交給時間慢慢發酵。", "author": "今日收尾"},
+    {"text": "把今天該做的事一件件收尾，心裡沒有掛念，晚上才能睡得安穩。", "author": "安心收尾"},
+    {"text": "面對變化時，調整方向比抱怨風向更能讓你穩住腳步。", "author": "順勢調整"},
+    {"text": "在忙碌的排程裡留一點緩衝，突發狀況來時才不會全盤打亂。", "author": "時間緩衝"},
+    {"text": "把每一次看似平凡的日常過好，累積起來就是厚實的生活。", "author": "日常厚實"},
+    {"text": "遇到難題先問清楚規則與條件，搞懂框架就少走一半冤枉路。", "author": "看清規則"},
+    {"text": "別用一時的衝動換取短暫的痛快，長遠的安心更值得守住。", "author": "長遠安心"},
+]
+
+# RSS 新聞來源（第 1 則為頭條，其餘為次要新聞）
+RSS_FEEDS = [
+    ("國內焦點", "https://feeds.feedburner.com/rsscna/politics"),
+    ("科技趨勢", "https://feeds.feedburner.com/rsscna/technology"),
+    ("財經動態", "https://feeds.feedburner.com/rsscna/finance"),
+    ("生活氣象", "https://feeds.feedburner.com/rsscna/lifehealth"),
+    ("國際快訊", "https://feeds.feedburner.com/rsscna/intworld"),
+    ("娛樂消息", "https://feeds.feedburner.com/rsscna/stars"),
+]
+
+# 列印模式："lp"（透過 CUPS 網路印表機）、"email"（寄送至印表機 Email）或 "none"（僅產出 PDF，不列印）
+PRINT_MODE = os.getenv("PRINT_MODE", "lp").strip().lower()
+
+# PRINT_MODE = "lp" 設定
+PRINTER_NAME = os.getenv("PRINTER_NAME", "DailyPaperPrinter").strip()
+PRINTER_URI = os.getenv("PRINTER_URI", "").strip()  # 例如 "ipp://192.168.1.49/ipp/print"
+PRINT_WAIT_SECONDS = int(os.getenv("PRINT_WAIT_SECONDS", "120"))
+
+# 新聞顯示數量與摘要長度設定（維持每分類 2 則，字數酌量收斂以貼合單頁 A4）
+NEWS_PER_FEED = int(os.getenv("NEWS_PER_FEED", "2"))
+NEWS_SUMMARY_MAX_LEN = int(os.getenv("NEWS_SUMMARY_MAX_LEN", "240"))
+SUB_NEWS_LIMIT = int(os.getenv("SUB_NEWS_LIMIT", "10"))
+
+# PRINT_MODE = "email" 設定
+SMTP_SERVER = os.getenv("SMTP_SERVER", "smtp.gmail.com").strip()
+SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
+SMTP_USER = os.getenv("SMTP_USER", "").strip()
+SMTP_PASS = os.getenv("SMTP_PASS", "").strip()
+PRINTER_EMAIL = os.getenv("PRINTER_EMAIL", "").strip()
+
+OUTPUT_DIR = "/app/output"
+# ==========================================
+
+WMO_CODE_MAP = {
+    0: "晴朗",
+    1: "晴時多雲",
+    2: "多雲",
+    3: "陰天",
+    45: "霧",
+    48: "霧淞",
+    51: "微雨",
+    53: "小雨",
+    55: "毛雨",
+    56: "凍毛雨",
+    57: "強凍毛雨",
+    61: "小雨",
+    63: "中雨",
+    65: "大雨",
+    66: "凍雨",
+    67: "強凍雨",
+    71: "小雪",
+    73: "中雪",
+    75: "大雪",
+    77: "冰粒",
+    80: "陣雨",
+    81: "中陣雨",
+    82: "強陣雨",
+    85: "陣雪",
+    86: "強陣雪",
+    95: "雷雨",
+    96: "雷雨冰雹",
+    99: "強雷雨雹",
+}
+
+
+def clean_html(text: str) -> str:
+    text = re.sub(r"<[^>]+>", "", text or "")
+    return " ".join(text.split())
+
+
+def pick_daily_quote() -> dict:
+    """隨機挑選一段勵志、有意義或名言語句作為每日一句"""
+    rng = random.SystemRandom()
+    return rng.choice(DAILY_QUOTES)
+
+
+def fetch_24h_weather(location: str = WEATHER_LOCATION, lat: float = WEATHER_LAT, lon: float = WEATHER_LON) -> dict:
+    """抓取指定地點未來 24 小時天氣概況（溫度區間、降雨機率、濕度與 4 個時段摘要）"""
+    fallback = {
+        "location": location,
+        "source": "Open-Meteo",
+        "temp_range": "--° ~ --°",
+        "max_rain_prob": "--",
+        "humidity": "--",
+        "slots": [],
+        "note": "目前無法取得天氣資料，請稍後再試。",
+    }
+    try:
+        url = "https://api.open-meteo.com/v1/forecast"
+        params = {
+            "latitude": lat,
+            "longitude": lon,
+            "hourly": "temperature_2m,relative_humidity_2m,precipitation_probability,weather_code",
+            "timezone": "Asia/Taipei",
+            "forecast_days": 2,
+        }
+        resp = requests.get(url, params=params, timeout=15)
+        resp.raise_for_status()
+        data = resp.json()
+        hourly = data.get("hourly", {})
+
+        times = hourly.get("time", [])
+        temps = hourly.get("temperature_2m", [])
+        humidities = hourly.get("relative_humidity_2m", [])
+        rain_probs = hourly.get("precipitation_probability", [])
+        codes = hourly.get("weather_code", [])
+
+        if not times or not temps:
+            return fallback
+
+        now_local = datetime.datetime.now().astimezone() if datetime.datetime.now().astimezone().tzinfo else datetime.datetime.now()
+        now_naive = now_local.replace(tzinfo=None)
+
+        start_idx = 0
+        for idx, t_str in enumerate(times):
+            try:
+                t_dt = datetime.datetime.fromisoformat(t_str)
+                if t_dt >= now_naive:
+                    start_idx = idx
+                    break
+            except ValueError:
+                continue
+
+        end_idx = min(len(times), start_idx + 24)
+        window_indices = list(range(start_idx, end_idx))
+        if not window_indices:
+            window_indices = list(range(min(len(times), 24)))
+
+        win_temps = [temps[i] for i in window_indices if i < len(temps) and temps[i] is not None]
+        win_rains = [rain_probs[i] for i in window_indices if i < len(rain_probs) and rain_probs[i] is not None]
+        win_hum = [humidities[i] for i in window_indices if i < len(humidities) and humidities[i] is not None]
+
+        min_t = round(min(win_temps)) if win_temps else None
+        max_t = round(max(win_temps)) if win_temps else None
+        temp_range = f"{min_t}° ~ {max_t}°" if min_t is not None and max_t is not None else "--° ~ --°"
+        max_rain = int(max(win_rains)) if win_rains else "--"
+        avg_hum = round(sum(win_hum) / len(win_hum)) if win_hum else "--"
+
+        sample_positions = [0, 3, 6, 9, 12, 15, 18, 21]
+        slots = []
+        for offset in sample_positions:
+            idx = start_idx + offset
+            if idx >= len(times):
+                break
+            try:
+                slot_dt = datetime.datetime.fromisoformat(times[idx])
+                slot_time = slot_dt.strftime("%H:%M")
+            except ValueError:
+                slot_time = times[idx][-5:]
+
+            code_val = codes[idx] if idx < len(codes) and codes[idx] is not None else -1
+            cond_text = WMO_CODE_MAP.get(int(code_val), "多雲")
+            t_val = temps[idx] if idx < len(temps) and temps[idx] is not None else None
+            t_text = f"{round(t_val)}°" if t_val is not None else "--°"
+            r_val = rain_probs[idx] if idx < len(rain_probs) and rain_probs[idx] is not None else 0
+
+            slots.append({
+                "time": slot_time,
+                "condition": cond_text,
+                "temp": t_text,
+                "rain_prob": int(r_val),
+            })
+
+        return {
+            "location": location,
+            "source": "Open-Meteo",
+            "temp_range": temp_range,
+            "max_rain_prob": max_rain,
+            "humidity": avg_hum,
+            "slots": slots,
+            "note": "",
+        }
+    except Exception as exc:
+        return {
+            **fallback,
+            "note": f"天氣讀取失敗：{clean_html(str(exc))[:36]}",
+        }
+
+
+def fetch_multi_calendar(sources: list[tuple[str, str]]) -> dict[str, list[dict]]:
+    """抓取多組 iCal 網址的『今天』、『明天』與『後日』行事曆事件，分別依時間排序"""
+    today = datetime.date.today()
+    tomorrow = today + datetime.timedelta(days=1)
+    day3 = today + datetime.timedelta(days=2)
+
+    start_dt = datetime.datetime.combine(today, datetime.time.min)
+    end_dt = datetime.datetime.combine(day3, datetime.time.max)
+
+    today_schedule = []
+    tomorrow_schedule = []
+    day3_schedule = []
+
+    for source_name, url in sources:
+        if not url:
+            continue
+        try:
+            resp = requests.get(url, timeout=15)
+            resp.raise_for_status()
+            cal = icalendar.Calendar.from_ical(resp.content)
+            events = recurring_ical_events.of(cal).between(start_dt, end_dt)
+
+            for ev in events:
+                dtstart_prop = ev.get("DTSTART")
+                if not dtstart_prop:
+                    continue
+                dtstart = dtstart_prop.dt
+                summary = clean_html(str(ev.get("SUMMARY", "未命名行程")))
+                location = clean_html(str(ev.get("LOCATION", "")))
+
+                if isinstance(dtstart, datetime.datetime):
+                    dt_local = dtstart.astimezone() if dtstart.tzinfo is not None else dtstart
+                    ev_date = dt_local.date()
+                    time_str = dt_local.strftime("%H:%M")
+                    sort_key = dt_local.strftime("%H:%M")
+                else:
+                    ev_date = dtstart
+                    time_str = "全天"
+                    sort_key = "00:00"
+
+                item = {
+                    "source": source_name,
+                    "time": time_str,
+                    "title": summary,
+                    "location": location,
+                    "sort_key": sort_key,
+                }
+
+                if ev_date >= day3:
+                    day3_schedule.append(item)
+                elif ev_date >= tomorrow:
+                    tomorrow_schedule.append(item)
+                else:
+                    today_schedule.append(item)
+        except Exception as exc:
+            err_item = {
+                "source": source_name,
+                "time": "提醒",
+                "title": f"{source_name}行事曆讀取失敗",
+                "location": clean_html(str(exc))[:50],
+                "sort_key": "99:99",
+            }
+            today_schedule.append(err_item)
+
+    today_schedule.sort(key=lambda x: (x["sort_key"], x["source"]))
+    tomorrow_schedule.sort(key=lambda x: (x["sort_key"], x["source"]))
+    day3_schedule.sort(key=lambda x: (x["sort_key"], x["source"]))
+
+    return {
+        "today": today_schedule,
+        "tomorrow": tomorrow_schedule,
+        "day3": day3_schedule,
+    }
+
+
+def fetch_news(feeds: list[tuple[str, str]]) -> list[dict]:
+    """抓取各分類 RSS 前 N 則新聞並酌量限制字數以維持單頁 A4 排版"""
+    articles = []
+    per_feed = max(1, NEWS_PER_FEED)
+    max_len = max(40, NEWS_SUMMARY_MAX_LEN)
+    short_len = max(25, max_len // 2)
+
+    for category, url in feeds:
+        try:
+            feed = feedparser.parse(url)
+            for entry in feed.entries[:per_feed]:
+                summary = clean_html(entry.get("summary", ""))
+                articles.append({
+                    "category": category,
+                    "title": clean_html(entry.get("title", "無標題")),
+                    "summary": summary[:max_len] + ("..." if len(summary) > max_len else ""),
+                    "short_summary": summary[:short_len] + ("..." if len(summary) > short_len else ""),
+                })
+        except Exception as exc:
+            articles.append({
+                "category": category,
+                "title": f"{category}新聞抓取失敗",
+                "summary": clean_html(str(exc))[:100],
+                "short_summary": "暫無資料",
+            })
+    return articles
+
+
+def render_pdf(
+    news_list: list[dict],
+    calendar_data: dict[str, list[dict]],
+    weather_data: dict | None = None,
+    daily_quote: dict | None = None,
+) -> str:
+    """填入 Jinja2 模板並轉出單頁 A4 PDF"""
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    with open("/app/template.html", "r", encoding="utf-8") as f:
+        tpl = Template(f.read())
+
+    weekdays = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
+    now = datetime.datetime.now()
+    date_str = f"{now.year}年{now.month:02d}月{now.day:02d}日 {weekdays[now.weekday()]}"
+
+    headline = news_list[0] if news_list else {
+        "category": "今日焦點",
+        "title": "今日尚無新聞資料",
+        "summary": "請檢查 RSS 來源或網路連線。",
+    }
+    sub_news = news_list[1 : 1 + max(1, SUB_NEWS_LIMIT)]
+
+    cn_weekdays = ["一", "二", "三", "四", "五", "六", "日"]
+    today_date = now.date()
+    tomorrow_date = today_date + datetime.timedelta(days=1)
+    day3_date = today_date + datetime.timedelta(days=2)
+
+    today_label = f"{today_date.month}/{today_date.day}({cn_weekdays[today_date.weekday()]})今日行事曆"
+    tomorrow_label = f"{tomorrow_date.month}/{tomorrow_date.day}({cn_weekdays[tomorrow_date.weekday()]})明日行事曆"
+    day3_label = f"{day3_date.month}/{day3_date.day}({cn_weekdays[day3_date.weekday()]})後日行事曆"
+
+    today_calendar = calendar_data.get("today", [])
+    tomorrow_calendar = calendar_data.get("tomorrow", [])
+    day3_calendar = calendar_data.get("day3", [])
+
+    html_content = tpl.render(
+        date_str=date_str,
+        headline=headline,
+        sub_news=sub_news,
+        weather=weather_data or {},
+        daily_quote=daily_quote or {},
+        today_label=today_label,
+        tomorrow_label=tomorrow_label,
+        day3_label=day3_label,
+        today_calendar=today_calendar,
+        tomorrow_calendar=tomorrow_calendar,
+        day3_calendar=day3_calendar,
+        calendar_list=today_calendar + tomorrow_calendar + day3_calendar,
+    )
+
+    html_path = os.path.join(OUTPUT_DIR, "today_news.html")
+    pdf_path = os.path.join(OUTPUT_DIR, "today_news.pdf")
+
+    with open(html_path, "w", encoding="utf-8") as f:
+        f.write(html_content)
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        page.goto(f"file://{html_path}", wait_until="networkidle")
+        page.pdf(path=pdf_path, format="A4", print_background=True)
+        browser.close()
+
+    return pdf_path
+
+
+def print_via_lp(pdf_path: str):
+    """啟動 CUPS 並將 A4 PDF 送往 Wi-Fi 網路印表機"""
+    subprocess.run(["service", "cups", "start"], check=False)
+
+    if PRINTER_URI and PRINTER_NAME:
+        subprocess.run(
+            ["lpadmin", "-p", PRINTER_NAME, "-E", "-v", PRINTER_URI, "-m", "everywhere"],
+            check=True,
+        )
+
+    subprocess.run(["cupsenable", PRINTER_NAME], check=False)
+
+    cmd = [
+        "lp",
+        "-d",
+        PRINTER_NAME,
+        "-o",
+        "media=A4",
+        "-o",
+        "fit-to-page",
+        "-o",
+        "sides=one-sided",
+        pdf_path,
+    ]
+    subprocess.run(cmd, check=True)
+
+    if PRINT_WAIT_SECONDS > 0:
+        time.sleep(PRINT_WAIT_SECONDS)
+
+    status = subprocess.run(
+        ["lpstat", "-t"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if status.stdout:
+        print(status.stdout)
+
+
+def print_via_email(pdf_path: str):
+    """將 A4 PDF 寄送至印表機專屬 Email 信箱進行列印"""
+    if not (SMTP_USER and SMTP_PASS and PRINTER_EMAIL):
+        raise ValueError("使用 email 列印模式時，必須設定 SMTP_USER、SMTP_PASS 與 PRINTER_EMAIL。")
+
+    msg = EmailMessage()
+    msg["Subject"] = f"Daily Newspaper {datetime.date.today().isoformat()}"
+    msg["From"] = SMTP_USER
+    msg["To"] = PRINTER_EMAIL
+    msg.set_content("Automated daily A4 newspaper PDF.")
+
+    with open(pdf_path, "rb") as f:
+        msg.add_attachment(
+            f.read(),
+            maintype="application",
+            subtype="pdf",
+            filename="today_news.pdf",
+        )
+
+    with smtplib.SMTP(SMTP_SERVER, SMTP_PORT) as server:
+        server.starttls()
+        server.login(SMTP_USER, SMTP_PASS)
+        server.send_message(msg)
+
+
+def main():
+    news = fetch_news(RSS_FEEDS)
+    cal = fetch_multi_calendar(ICAL_SOURCES)
+    weather = fetch_24h_weather(WEATHER_LOCATION, WEATHER_LAT, WEATHER_LON)
+    quote = pick_daily_quote()
+    pdf_path = render_pdf(news, cal, weather, quote)
+
+    if PRINT_MODE == "none":
+        print(f"[{datetime.datetime.now()}] 已產出 PDF（略過列印）：{pdf_path}")
+    elif PRINT_MODE == "email":
+        print_via_email(pdf_path)
+        print(f"[{datetime.datetime.now()}] 完成產出與 Email 送印：{pdf_path}")
+    else:
+        print_via_lp(pdf_path)
+        print(f"[{datetime.datetime.now()}] 完成產出與送印：{pdf_path}")
+
+
+if __name__ == "__main__":
+    main()
