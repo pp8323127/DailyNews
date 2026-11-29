@@ -40,7 +40,7 @@ daily-morning-paper/
 ### 1. 取得專案程式碼
 
 ```bash
-git clone https://github.com/你的帳號/你的專案名稱.git
+git clone https://github.com/pp8323127/DailyNews.git
 cd 你的專案名稱
 mkdir -p output
 ```
@@ -109,7 +109,7 @@ docker run --rm \
   -e PRINT_MODE="lp" \
   -e PRINTER_URI="ipp://你的印表機IP/ipp/print" \
   -e PRINTER_NAME="HomePrinter" \
-  -e ICAL_URLS="個人|https://calendar.google.com/calendar/ical/xxx/basic.ics" \
+  -e ICAL_URLS="工作|你的ICS連結1,生活|你的ICS連結2" \
   -v $(pwd)/output:/app/output \
   daily-paper:latest
 ```
